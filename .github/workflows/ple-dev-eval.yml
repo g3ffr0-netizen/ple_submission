@@ -24,12 +24,17 @@ on:
         default: ""
         type: string
       judge_model:
-        description: "Optional LLM judge model override for rubric/checks-judge tasks (default: claude-opus-5-5; e.g. gemini-4-argon)"
+        description: "Optional Gemini AI Studio judge model when enable_llm_judge=true (default: gemini-3.8-flash; never Vertex/Claude)"
         required: false
         default: ""
         type: string
+      enable_llm_judge:
+        description: "Enable LLM-judged rubric/checks-judge tasks (default: false — deterministic checks tasks only to save credits)"
+        required: false
+        default: false
+        type: boolean
       model_override:
-        description: "Optional sponsored model_api override for benchmarking (e.g. google-cloud/gemini-4-carbon, google-cloud/gemini-4-neon, google-cloud/gemini-4-hydrogen, google-cloud/claude-opus-5-5)"
+        description: "Optional Gemini AI Studio model_api override (e.g. google-cloud/gemini-4-carbon, google-cloud/gemini-4-neon, google-cloud/gemini-4-hydrogen, google-cloud/gemini-4-argon, google-cloud/gemini-3.8-flash)"
         required: false
         default: ""
         type: string
@@ -54,21 +59,31 @@ jobs:
       - name: Validate required secrets and inputs
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TASK_LIMIT: ${{ inputs.task_limit }}
           MAX_PARALLEL: ${{ inputs.max_parallel }}
           COMMIT_ARTIFACTS: ${{ inputs.commit_artifacts }}
           TASKS_INPUT: ${{ inputs.tasks }}
+          MODEL_OVERRIDE: ${{ inputs.model_override }}
+          JUDGE_MODEL_INPUT: ${{ inputs.judge_model }}
+          ENABLE_LLM_JUDGE: ${{ inputs.enable_llm_judge }}
         run: |
           python3 - <<'PY'
-          import json
           import os
           import sys
 
+          AI_STUDIO_GEMINI_MODELS = {
+              "gemini-4-carbon",
+              "gemini-4-neon",
+              "gemini-4-hydrogen",
+              "gemini-4-argon",
+              "gemini-3.8-flash",
+              "gemini-3.1-pro-preview",
+          }
+
           missing = [
               name
-              for name in ("HF_TOKEN", "GCP_SA_KEY", "VERTEXAI_PROJECT")
+              for name in ("HF_TOKEN", "GEMINI_API_KEY")
               if not os.environ.get(name, "").strip()
           ]
           if missing:
@@ -78,15 +93,27 @@ jobs:
               )
               sys.exit(1)
 
-          try:
-              sa = json.loads(os.environ["GCP_SA_KEY"])
-              assert isinstance(sa, dict) and sa.get("client_email") and sa.get("private_key")
-          except Exception:
-              print(
-                  "::error::GCP_SA_KEY must be valid Google Cloud service account JSON.",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
+          raw_override = os.environ.get("MODEL_OVERRIDE", "").strip()
+          if raw_override:
+              norm_m = raw_override.split("/")[-1].strip()
+              if norm_m not in AI_STUDIO_GEMINI_MODELS:
+                  print(
+                      f"::error::Unsupported model_override {raw_override!r} for Gemini AI Studio proxy. "
+                      f"Allowed Gemini models: {sorted(AI_STUDIO_GEMINI_MODELS)} (Claude/Vertex AI disabled).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          raw_judge = os.environ.get("JUDGE_MODEL_INPUT", "").strip()
+          if raw_judge:
+              norm_j = raw_judge.split("/")[-1].strip()
+              if norm_j not in AI_STUDIO_GEMINI_MODELS:
+                  print(
+                      f"::error::Unsupported judge_model {raw_judge!r} for Gemini AI Studio proxy. "
+                      f"Allowed Gemini models: {sorted(AI_STUDIO_GEMINI_MODELS)} (Claude/Vertex AI disabled).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
 
           raw_limit = os.environ.get("TASK_LIMIT", "3").strip() or "3"
           try:
@@ -109,7 +136,9 @@ jobs:
               sys.exit(1)
 
           print(
-              f"Validated inputs: task_limit={limit}, max_parallel={max_p}, "
+              f"Validated inputs (Gemini AI Studio only): task_limit={limit}, max_parallel={max_p}, "
+              f"enable_llm_judge={os.environ.get('ENABLE_LLM_JUDGE')}, "
+              f"model_override={raw_override or '(submission.yaml)'!r}, "
               f"commit_artifacts={os.environ.get('COMMIT_ARTIFACTS')}, "
               f"tasks={os.environ.get('TASKS_INPUT', '').strip()!r}"
           )
@@ -165,32 +194,29 @@ jobs:
           echo "builder_ref=ghcr.io/${REPO_LC}/${BUILDER_TAG}" >> "$GITHUB_OUTPUT"
           docker pull "ghcr.io/${REPO_LC}/${BUILDER_TAG}" && docker tag "ghcr.io/${REPO_LC}/${BUILDER_TAG}" "${BUILDER_TAG}" || true
 
-      - name: Start local Vertex AI model proxy
+      - name: Start local Gemini AI Studio LiteLLM proxy (no Vertex AI / GCP)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           JUDGE_MODEL_INPUT: ${{ inputs.judge_model }}
+          ENABLE_LLM_JUDGE: ${{ inputs.enable_llm_judge }}
         run: |
           umask 077
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          key_path = Path(os.environ["RUNNER_TEMP"]) / "gcp-sa-key.json"
-          key_path.write_text(os.environ["GCP_SA_KEY"], encoding="utf-8")
-          os.chmod(key_path, 0o600)
-          PY
-
           PROXY_KEY=$(openssl rand -hex 24)
           echo "::add-mask::$PROXY_KEY"
           echo "MODEL_PROXY_KEY=$PROXY_KEY" >> "$GITHUB_ENV"
           echo "MODEL_PROXY_URL=http://localhost:4000" >> "$GITHUB_ENV"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/gcp-sa-key.json" >> "$GITHUB_ENV"
 
-          RESOLVED_JUDGE=$(printf '%s' "$JUDGE_MODEL_INPUT" | tr -d '[:space:]' | sed 's|^google-cloud/||')
-          if [ -n "$RESOLVED_JUDGE" ]; then
+          RESOLVED_JUDGE=""
+          if [ "${ENABLE_LLM_JUDGE:-false}" = "true" ]; then
+            RESOLVED_JUDGE=$(printf '%s' "$JUDGE_MODEL_INPUT" | tr -d '[:space:]' | sed 's|^google-cloud/||')
+            if [ -z "$RESOLVED_JUDGE" ]; then
+              RESOLVED_JUDGE="gemini-3.8-flash"
+            fi
             echo "JUDGE_MODEL=$RESOLVED_JUDGE" >> "$GITHUB_ENV"
-            echo "Using overridden LLM judge model: $RESOLVED_JUDGE"
+            echo "LLM judge enabled via Gemini AI Studio: $RESOLVED_JUDGE"
+          else
+            echo "LLM judge disabled (deterministic checks tasks only)."
           fi
 
           {
@@ -204,7 +230,7 @@ jobs:
           chmod 600 "$RUNNER_TEMP/local.env"
 
           export MODEL_PROXY_KEY="$PROXY_KEY"
-          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/gcp-sa-key.json"
+          export GEMINI_API_KEY="$GEMINI_API_KEY"
           pushd "$RUNNER_TEMP/ple_kit" >/dev/null
           uv run python - <<'PY'
           import json
@@ -213,32 +239,32 @@ jobs:
           import yaml
 
           cfg_path = Path(os.environ["RUNNER_TEMP"]) / "ple_kit" / "kit" / "model_proxy" / "config.yaml"
-          cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-
-          model_list = list(cfg.get("model_list") or [])
-          existing_names = {str(m.get("model_name") or "") for m in model_list if isinstance(m, dict)}
-          for new_g4 in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"):
-              if new_g4 not in existing_names:
-                  model_list.append(
-                      {
-                          "model_name": new_g4,
-                          "litellm_params": {
-                              "model": f"vertex_ai/{new_g4}",
-                              "vertex_project": "os.environ/VERTEXAI_PROJECT",
-                              "vertex_location": "global",
-                          },
-                      }
-                  )
-          cfg["model_list"] = model_list
-
-          litellm_settings = dict(cfg.get("litellm_settings") or {})
-          litellm_settings["num_retries"] = 6
-          litellm_settings["request_timeout"] = max(int(litellm_settings.get("request_timeout") or 0), 600)
-          cfg["litellm_settings"] = litellm_settings
-
-          router_settings = dict(cfg.get("router_settings") or {})
-          router_settings.update(
-              {
+          gemini_models = [
+              "gemini-4-carbon",
+              "gemini-4-neon",
+              "gemini-4-hydrogen",
+              "gemini-4-argon",
+              "gemini-3.8-flash",
+              "gemini-3.1-pro-preview",
+          ]
+          cfg = {
+              "model_list": [
+                  {
+                      "model_name": m,
+                      "litellm_params": {
+                          "model": f"gemini/{m}",
+                          "api_key": "os.environ/GEMINI_API_KEY",
+                      },
+                  }
+                  for m in gemini_models
+              ],
+              "litellm_settings": {
+                  "callbacks": ["effort_default.instance"],
+                  "drop_params": True,
+                  "num_retries": 6,
+                  "request_timeout": 600,
+              },
+              "router_settings": {
                   "num_retries": 6,
                   "timeout": 600,
                   "retry_after": 10,
@@ -251,38 +277,29 @@ jobs:
                       "AuthenticationErrorRetries": 0,
                       "ContentPolicyViolationErrorRetries": 0,
                   },
-              }
-          )
-          cfg["router_settings"] = router_settings
-
+              },
+              "general_settings": {
+                  "master_key": "os.environ/MODEL_PROXY_KEY",
+              },
+          }
           cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-          print(
-              "Configured LiteLLM proxy retry policy:",
-              json.dumps(
-                  {
-                      "litellm_settings": {
-                          "num_retries": litellm_settings["num_retries"],
-                          "request_timeout": litellm_settings["request_timeout"],
-                      },
-                      "router_settings": router_settings,
-                  },
-                  sort_keys=True,
-              ),
-          )
+          print("Configured Gemini AI Studio LiteLLM proxy models:", json.dumps(gemini_models))
           PY
           popd >/dev/null
-          bash "$RUNNER_TEMP/ple_kit/kit/model_proxy/start.sh" >"$RUNNER_TEMP/model_proxy.log" 2>&1 &
+          uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/ple_kit/kit/model_proxy/config.yaml" \
+            --host 0.0.0.0 --port 4000 >"$RUNNER_TEMP/model_proxy.log" 2>&1 &
           PROXY_PID=$!
           echo "PROXY_PID=$PROXY_PID" >> "$GITHUB_ENV"
 
           for _ in $(seq 1 180); do
             if ! kill -0 "$PROXY_PID" 2>/dev/null; then
-              echo "::error::kit/model_proxy/start.sh exited prematurely"
+              echo "::error::LiteLLM proxy exited prematurely"
               tail -n 60 "$RUNNER_TEMP/model_proxy.log" || true
               exit 1
             fi
             if curl -fsS -H "Authorization: Bearer $PROXY_KEY" http://127.0.0.1:4000/v1/models >/dev/null 2>&1; then
-              echo "Local Vertex AI model proxy is ready on http://0.0.0.0:4000"
+              echo "Local Gemini AI Studio LiteLLM proxy is ready on http://0.0.0.0:4000"
               exit 0
             fi
             sleep 1
@@ -295,7 +312,20 @@ jobs:
       - name: Run official kit check --cancel-test
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_OVERRIDE: ${{ inputs.model_override }}
         run: |
+          if [ -n "$MODEL_OVERRIDE" ]; then
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+          sub_path = Path(os.environ["GITHUB_WORKSPACE"]) / "submission.yaml"
+          data = yaml.safe_load(sub_path.read_text(encoding="utf-8")) or {}
+          data["model_api"] = os.environ["MODEL_OVERRIDE"].strip()
+          sub_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+          print(f"kit check override: submission.yaml model_api -> {data['model_api']}")
+          PY
+          fi
           cd "$RUNNER_TEMP/ple_kit"
           uv run python -m kit check "$GITHUB_WORKSPACE" --cancel-test --env-file "$RUNNER_TEMP/local.env"
 
@@ -314,6 +344,7 @@ jobs:
           TASK_LIMIT: ${{ inputs.task_limit }}
           MAX_PARALLEL: ${{ inputs.max_parallel }}
           TASKS_INPUT: ${{ inputs.tasks }}
+          ENABLE_LLM_JUDGE: ${{ inputs.enable_llm_judge }}
         run: |
           cd "$RUNNER_TEMP/ple_kit"
           uv run python - <<'PY'
@@ -324,9 +355,11 @@ jobs:
           from pathlib import Path
 
           raw_tasks = os.environ.get("TASKS_INPUT", "").strip()
+          enable_judge = os.environ.get("ENABLE_LLM_JUDGE", "false").strip().lower() == "true"
           dev_set = yaml.safe_load((Path(os.environ["RUNNER_TEMP"]) / "ple_kit" / "eval" / "dev_set.yaml").read_text(encoding="utf-8"))
           tasks = dev_set["tasks"]
-          known_ids = {t["id"] for t in tasks}
+          by_id = {t["id"]: t for t in tasks}
+          known_ids = set(by_id.keys())
 
           if raw_tasks:
               requested = []
@@ -341,21 +374,37 @@ jobs:
               if unknown:
                   print(f"::error::Unknown task id(s): {', '.join(unknown)}", file=sys.stderr)
                   sys.exit(1)
-              selected = requested
+              if not enable_judge:
+                  skipped = [tid for tid in requested if by_id[tid].get("grading") != "checks"]
+                  if skipped:
+                      print(
+                          f"::warning::enable_llm_judge=false — skipping LLM-judged task(s) to save credits: {', '.join(skipped)}"
+                      )
+                  selected = [tid for tid in requested if by_id[tid].get("grading") == "checks"]
+                  if not selected:
+                      print(
+                          "::error::All requested tasks require an LLM judge, but enable_llm_judge=false. "
+                          "Pass deterministic checks tasks or set enable_llm_judge=true.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              else:
+                  selected = requested
               max_p = min(len(selected), int(os.environ.get("MAX_PARALLEL", "3") or "3"))
           else:
+              pool = tasks if enable_judge else [t for t in tasks if t.get("grading") == "checks"]
               limit = int(os.environ.get("TASK_LIMIT", "3") or "3")
-              max_p = min(limit, int(os.environ.get("MAX_PARALLEL", "3") or "3"))
-              if limit >= len(tasks):
-                  selected = [t["id"] for t in tasks]
+              max_p = min(limit, len(pool), int(os.environ.get("MAX_PARALLEL", "3") or "3"))
+              if limit >= len(pool):
+                  selected = [t["id"] for t in pool]
               else:
                   ordered = sorted(
-                      tasks,
+                      pool,
                       key=lambda t: (0 if t.get("grading") == "checks" else (1 if t.get("grading") == "checks-judge" else 2)),
                   )
                   selected = [t["id"] for t in ordered[:limit]]
 
-          print(f"Selected {len(selected)} task(s) with max_parallel={max_p}: {selected}")
+          print(f"Selected {len(selected)} task(s) (enable_llm_judge={enable_judge}) with max_parallel={max_p}: {selected}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"tasks_json={json.dumps(selected)}\n")
               fh.write(f"max_parallel={max_p}\n")
@@ -367,7 +416,7 @@ jobs:
           if [ -n "${PROXY_PID:-}" ]; then
             kill "$PROXY_PID" 2>/dev/null || true
           fi
-          rm -f "$RUNNER_TEMP/gcp-sa-key.json" "$RUNNER_TEMP/local.env"
+          rm -f "$RUNNER_TEMP/local.env"
 
   eval-task:
     needs: plan-and-check
@@ -557,32 +606,29 @@ jobs:
             df -h /
           fi
 
-      - name: Start local Vertex AI model proxy
+      - name: Start local Gemini AI Studio LiteLLM proxy (no Vertex AI / GCP)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           JUDGE_MODEL_INPUT: ${{ inputs.judge_model }}
+          ENABLE_LLM_JUDGE: ${{ inputs.enable_llm_judge }}
         run: |
           umask 077
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          key_path = Path(os.environ["RUNNER_TEMP"]) / "gcp-sa-key.json"
-          key_path.write_text(os.environ["GCP_SA_KEY"], encoding="utf-8")
-          os.chmod(key_path, 0o600)
-          PY
-
           PROXY_KEY=$(openssl rand -hex 24)
           echo "::add-mask::$PROXY_KEY"
           echo "MODEL_PROXY_KEY=$PROXY_KEY" >> "$GITHUB_ENV"
           echo "MODEL_PROXY_URL=http://localhost:4000" >> "$GITHUB_ENV"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/gcp-sa-key.json" >> "$GITHUB_ENV"
 
-          RESOLVED_JUDGE=$(printf '%s' "$JUDGE_MODEL_INPUT" | tr -d '[:space:]' | sed 's|^google-cloud/||')
-          if [ -n "$RESOLVED_JUDGE" ]; then
+          RESOLVED_JUDGE=""
+          if [ "${ENABLE_LLM_JUDGE:-false}" = "true" ]; then
+            RESOLVED_JUDGE=$(printf '%s' "$JUDGE_MODEL_INPUT" | tr -d '[:space:]' | sed 's|^google-cloud/||')
+            if [ -z "$RESOLVED_JUDGE" ]; then
+              RESOLVED_JUDGE="gemini-3.8-flash"
+            fi
             echo "JUDGE_MODEL=$RESOLVED_JUDGE" >> "$GITHUB_ENV"
-            echo "Using overridden LLM judge model: $RESOLVED_JUDGE"
+            echo "LLM judge enabled via Gemini AI Studio: $RESOLVED_JUDGE"
+          else
+            echo "LLM judge disabled (deterministic checks tasks only)."
           fi
 
           {
@@ -596,7 +642,7 @@ jobs:
           chmod 600 "$RUNNER_TEMP/local.env"
 
           export MODEL_PROXY_KEY="$PROXY_KEY"
-          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/gcp-sa-key.json"
+          export GEMINI_API_KEY="$GEMINI_API_KEY"
           pushd "$RUNNER_TEMP/ple_kit" >/dev/null
           uv run python - <<'PY'
           import json
@@ -605,32 +651,32 @@ jobs:
           import yaml
 
           cfg_path = Path(os.environ["RUNNER_TEMP"]) / "ple_kit" / "kit" / "model_proxy" / "config.yaml"
-          cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-
-          model_list = list(cfg.get("model_list") or [])
-          existing_names = {str(m.get("model_name") or "") for m in model_list if isinstance(m, dict)}
-          for new_g4 in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"):
-              if new_g4 not in existing_names:
-                  model_list.append(
-                      {
-                          "model_name": new_g4,
-                          "litellm_params": {
-                              "model": f"vertex_ai/{new_g4}",
-                              "vertex_project": "os.environ/VERTEXAI_PROJECT",
-                              "vertex_location": "global",
-                          },
-                      }
-                  )
-          cfg["model_list"] = model_list
-
-          litellm_settings = dict(cfg.get("litellm_settings") or {})
-          litellm_settings["num_retries"] = 6
-          litellm_settings["request_timeout"] = max(int(litellm_settings.get("request_timeout") or 0), 600)
-          cfg["litellm_settings"] = litellm_settings
-
-          router_settings = dict(cfg.get("router_settings") or {})
-          router_settings.update(
-              {
+          gemini_models = [
+              "gemini-4-carbon",
+              "gemini-4-neon",
+              "gemini-4-hydrogen",
+              "gemini-4-argon",
+              "gemini-3.8-flash",
+              "gemini-3.1-pro-preview",
+          ]
+          cfg = {
+              "model_list": [
+                  {
+                      "model_name": m,
+                      "litellm_params": {
+                          "model": f"gemini/{m}",
+                          "api_key": "os.environ/GEMINI_API_KEY",
+                      },
+                  }
+                  for m in gemini_models
+              ],
+              "litellm_settings": {
+                  "callbacks": ["effort_default.instance"],
+                  "drop_params": True,
+                  "num_retries": 6,
+                  "request_timeout": 600,
+              },
+              "router_settings": {
                   "num_retries": 6,
                   "timeout": 600,
                   "retry_after": 10,
@@ -643,38 +689,29 @@ jobs:
                       "AuthenticationErrorRetries": 0,
                       "ContentPolicyViolationErrorRetries": 0,
                   },
-              }
-          )
-          cfg["router_settings"] = router_settings
-
+              },
+              "general_settings": {
+                  "master_key": "os.environ/MODEL_PROXY_KEY",
+              },
+          }
           cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-          print(
-              "Configured LiteLLM proxy retry policy:",
-              json.dumps(
-                  {
-                      "litellm_settings": {
-                          "num_retries": litellm_settings["num_retries"],
-                          "request_timeout": litellm_settings["request_timeout"],
-                      },
-                      "router_settings": router_settings,
-                  },
-                  sort_keys=True,
-              ),
-          )
+          print("Configured Gemini AI Studio LiteLLM proxy models:", json.dumps(gemini_models))
           PY
           popd >/dev/null
-          bash "$RUNNER_TEMP/ple_kit/kit/model_proxy/start.sh" >"$RUNNER_TEMP/model_proxy.log" 2>&1 &
+          uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/ple_kit/kit/model_proxy/config.yaml" \
+            --host 0.0.0.0 --port 4000 >"$RUNNER_TEMP/model_proxy.log" 2>&1 &
           PROXY_PID=$!
           echo "PROXY_PID=$PROXY_PID" >> "$GITHUB_ENV"
 
           for _ in $(seq 1 180); do
             if ! kill -0 "$PROXY_PID" 2>/dev/null; then
-              echo "::error::kit/model_proxy/start.sh exited prematurely"
+              echo "::error::LiteLLM proxy exited prematurely"
               tail -n 60 "$RUNNER_TEMP/model_proxy.log" || true
               exit 1
             fi
             if curl -fsS -H "Authorization: Bearer $PROXY_KEY" http://127.0.0.1:4000/v1/models >/dev/null 2>&1; then
-              echo "Local Vertex AI model proxy is ready on http://0.0.0.0:4000"
+              echo "Local Gemini AI Studio LiteLLM proxy is ready on http://0.0.0.0:4000"
               exit 0
             fi
             sleep 1
@@ -684,8 +721,8 @@ jobs:
           tail -n 60 "$RUNNER_TEMP/model_proxy.log" || true
           exit 1
 
-      - name: Pre-flight Vertex AI judge quota check (rubric / checks-judge)
-        if: ${{ steps.task_meta.outputs.grading == 'rubric' || steps.task_meta.outputs.grading == 'checks-judge' }}
+      - name: Pre-flight Gemini AI Studio judge quota check (only when enable_llm_judge=true)
+        if: ${{ inputs.enable_llm_judge && (steps.task_meta.outputs.grading == 'rubric' || steps.task_meta.outputs.grading == 'checks-judge') }}
         run: |
           python3 - <<'PY'
           import json
@@ -696,7 +733,7 @@ jobs:
 
           proxy_key = os.environ["MODEL_PROXY_KEY"]
           base_url = os.environ.get("MODEL_PROXY_URL", "http://127.0.0.1:4000").rstrip("/")
-          requested_judge = (os.environ.get("JUDGE_MODEL") or "claude-opus-5-5").strip()
+          requested_judge = (os.environ.get("JUDGE_MODEL") or "gemini-3.8-flash").strip()
           headers = {
               "Authorization": f"Bearer {proxy_key}",
               "Content-Type": "application/json",
@@ -714,12 +751,8 @@ jobs:
           base_name = requested_judge[:-6] if requested_judge.endswith("-judge") else requested_judge
           judge_model = next(
               (cand for cand in (f"{base_name}-judge", base_name, requested_judge) if cand in models),
-              None,
+              requested_judge,
           )
-          if judge_model is None and base_name == "claude-opus-5-5":
-              judge_model = next((m for m in models if "opus" in m.lower()), None)
-          if judge_model is None:
-              judge_model = requested_judge
 
           body = json.dumps(
               {
@@ -736,13 +769,13 @@ jobs:
           )
           try:
               with urllib.request.urlopen(probe, timeout=300) as resp:
-                  print(f"Pre-flight judge probe PASSED for {judge_model} (HTTP {resp.status}).")
+                  print(f"Pre-flight Gemini AI Studio judge probe PASSED for {judge_model} (HTTP {resp.status}).")
           except urllib.error.HTTPError as exc:
               err_body = exc.read().decode("utf-8", errors="replace")
               err_low = err_body.lower()
               if exc.code == 429 or any(tok in err_low for tok in ("ratelimiterror", "quota exceeded", "resource_exhausted")):
                   print(
-                      f"::error::Vertex AI judge quota is currently throttled (HTTP {exc.code}) for {judge_model}; "
+                      f"::error::Gemini AI Studio judge quota is currently throttled (HTTP {exc.code}) for {judge_model}; "
                       f"aborting before Harbor/agent spend: {err_body[:400]}",
                       file=sys.stderr,
                   )
@@ -943,7 +976,7 @@ jobs:
           if [ -n "${PROXY_PID:-}" ]; then
             kill "$PROXY_PID" 2>/dev/null || true
           fi
-          rm -f "$RUNNER_TEMP/gcp-sa-key.json" "$RUNNER_TEMP/local.env"
+          rm -f "$RUNNER_TEMP/local.env"
           if [ -n "${EVAL_EXIT:-}" ] && [ "$EVAL_EXIT" != "0" ]; then
             echo "::error::eval/run.py exited with status $EVAL_EXIT"
             exit 1
@@ -1010,7 +1043,7 @@ jobs:
           results_by_task = {}
           submission_name = "ple-submission"
           model_api = "google-cloud/gemini-3.8-flash"
-          judge_model = "claude-opus-5-5"
+          judge_model = "disabled (checks-only)"
 
           for sub_dir in sorted(task_art_root.glob("ple-task-*")):
               res_file = sub_dir / "results.json"
@@ -1051,7 +1084,6 @@ jobs:
               "gemini-4-neon": {"input": 1.25, "cache": 0.31, "output": 10.00},
               "gemini-4-hydrogen": {"input": 0.30, "cache": 0.08, "output": 2.50},
               "gemini-3.1-pro-preview": {"input": 1.25, "cache": 0.31, "output": 10.00},
-              "claude-opus-5-5": {"input": 15.00, "cache": 1.50, "output": 75.00},
           }
           DEFAULT_RATE = {"input": 0.50, "cache": 0.12, "output": 2.00}
           rate = RATES.get(model_api.split("/")[-1], DEFAULT_RATE)
