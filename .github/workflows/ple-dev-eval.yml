@@ -39,7 +39,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: ple-dev-eval-${{ github.ref }}
+  group: ple-dev-eval-${{ github.ref }}-${{ inputs.model_override || 'default' }}
   cancel-in-progress: false
 
 jobs:
