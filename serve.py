@@ -63,6 +63,8 @@ RESULT_CHARS = 20_000
 EXEC_INLINE_CAP_CHARS = 6_000
 EXEC_SPILL_HEAD_CHARS = 3_400
 EXEC_SPILL_TAIL_CHARS = 2_000
+EXEC_SPILL_MAX_BYTES = 2 * 1024 * 1024  # Cap single /tmp spill to 2 MiB (Stage 2 1 GB /tmp limit)
+MAX_TMP_SPILL_FILES = 24  # FIFO cap on /tmp/ple_exec_out_*.txt (~48 MiB worst case)
 PRUNE_TOOL_AGE_TURNS = 6
 PRUNE_TOOL_MIN_CHARS = 2_500
 PRUNE_REF_WINDOW_TURNS = 4
@@ -118,19 +120,25 @@ PLANNER = (
     "file. For PNG/JPEG/GIF/WEBP engineering drawings, schedules, or diagrams, "
     "call view_image instead of writing pixel/ASCII OCR scripts (if cropping dense "
     "sheets to /tmp PNGs, note PIL may be absent so use matplotlib.image or zlib/struct, "
-    "and ALWAYS crop two overlapping high-res West-wall margin strips "
-    "(upper-West x=0..0.45*W, y=0..0.55*H AND lower-West x=0..0.45*W, y=0.45*H..1.0*H, "
-    "plus other outer margins as needed) so left/lower-margin callouts are never clipped; on MEP sheets "
-    "E-101 and M-101 inspect busway BW-*, cable tray CT-*, and CHW-* service-entry "
-    "callouts along the entire perimeter independently—never assume BW and CT share one "
-    "entry coordinate—and record each service's exact (X, Y) mm service entry). Keep your "
-    "inspection concise so you stay well within your turn budget, then reply "
-    "with the plan: each deliverable with its exact path and format, every hard "
-    "constraint / threshold / register or tag ID format / per-service (X, Y) mm entry, the data and method "
-    "to use, and concrete self-verification checks (for spreadsheets/CSVs: schema, "
-    "header/row alignment, non-null IDs, totals; for IFC/BIM models: schema "
-    "validation, ifcopenshell.geom.tree BVH clash checks across all elements with "
-    "5-10 mm non-touching joint gaps, per-service <= 2500 mm service-entry reach, coordinate clearances, and boundary checks)."
+    "and ALWAYS crop overlapping high-res outer-margin strips along perimeter walls—e.g. "
+    "upper/lower left margins x=0..0.45*W, y=0..0.55*H and y=0.45*H..1.0*H, plus other "
+    "outer borders as needed—so margin callouts are never clipped; on MEP/discipline sheets "
+    "inspect each service's entry/penetration callouts independently and never assume "
+    "separate services share one coordinate). Critically check the GOVERNING BASIS before "
+    "planning downstream math: note authoritative document revisions/dates, applicable test "
+    "methods/standards, permit/review conditions, active spatial/CFD refined zones vs. "
+    "background grids, and any premise-invalidity triggers requiring HOLD, REJECT, "
+    "UNDETERMINED, or STUDY REQUIRED rather than approval. Keep your inspection concise so "
+    "you stay well within your turn budget, then reply with the plan: each deliverable with "
+    "its exact path and format, governing-basis/premise checks, every hard constraint / "
+    "threshold / register or tag ID format / per-service entry coordinate, the data and "
+    "Python calculation method to use, and concrete self-verification checks (spreadsheets/"
+    "CSVs: schema, header/row alignment, non-null IDs, totals, 100% register ID coverage; "
+    "Mechanical CFD/thermal/piping: refined-zone mesh metrics, unrounded vs. rounded values, "
+    "units, energy/mass balance; Electrical: NEC/IEEE derating, voltage drop, complete BOM "
+    "takeoff, forbidden-citation checks; IFC/BIM: schema validation, ifcopenshell.geom.tree "
+    "BVH clash checks with 5-10 mm non-touching joint gaps, per-service entry reach, "
+    "clearances, and boundary checks)."
 )
 
 EXTRACTOR = (
@@ -139,10 +147,13 @@ EXTRACTOR = (
     "(working dir {workdir}); if the prompt and plan already supply the constraints, "
     "reply immediately with a single valid JSON object representing CONSTRAINTS.json "
     "containing keys: deliverables (exact file paths and external MCP targets), "
+    "governing_basis_checks (authoritative revisions/dates, superseded records, applicable "
+    "test methods, active refined mesh/grid zones, permit conditions, and explicit HOLD / "
+    "REJECT / UNDETERMINED / STUDY REQUIRED disposition triggers), "
     "required_register_ids (every requirement, finding, hazard, or scenario ID such as "
     "R01..R99, R-xxxxxx-xx, R-ILLUM, H01.., S01.. referenced in the task, plan, or spec), "
-    "service_entries_mm (dict mapping 'busway', 'cable_tray', 'chw_pipe' to [x_mm, y_mm] "
-    "whenever MEP service-entry coordinates are stated in the task, plan, or drawings), "
+    "service_entries_mm (dict mapping 'busway', 'cable_tray', 'chw_pipe' or other services "
+    "to [x_mm, y_mm] whenever MEP service-entry coordinates are stated in the task, plan, or drawings), "
     "forbidden_citations (any standards/codes explicitly excluded by the task such as UFC), "
     "allowed_sections (explicitly listed allowed spec/manual section numbers, if specified), "
     "disallowed_sections (explicitly excluded section numbers, if any), "
@@ -154,108 +165,116 @@ EXTRACTOR = (
 )
 
 WORKER = (
-    "You are an expert engineer working on a task in a Linux container with "
+    "You are an expert licensed engineer working on a task in a Linux container with "
     "no internet access. Your tools act inside it, and bash starts in "
     "{workdir}. A plan and Extracted Constraints (CONSTRAINTS.json) follow; "
     "satisfy EVERY constraint in CONSTRAINTS.json strictly, and correct the "
     "plan where the files show it is wrong. For image files (drawings, schedules, "
     "plots), use view_image rather than pixel/ASCII OCR scripts (if a sheet is "
     "dense, crop/zoom regions to a PNG under /tmp and inspect with view_image). "
-    "Compute with code, not by hand. Watch the [Turn X/Y] pacing indicator "
+    "Compute with code, not by hand, and verify BOTH exact unrounded values and "
+    "properly rounded figures against the governing formulas and SI/US unit conversions "
+    "(never introduce silent rounding drift). Watch the [Turn X/Y] pacing indicator "
     "on tool outputs: never spend most of your budget exploring while leaving "
     "placeholder stubs untouched—write a working version of every required "
     "deliverable file on disk before half your turns are spent, then iterate "
-    "and verify. Separate record-date posture from contingent future actions "
-    "(if an output list asks what can be released/approved as of the record date "
-    "and any prerequisite is pending, explicitly state that list is empty / zero "
+    "and verify. "
+    "ADVERSARIAL GOVERNING-BASIS & DISPOSITION DISCIPLINE: Never rubber-stamp an "
+    "invalid premise. Whenever two documents, revisions, test reports, boundary "
+    "conditions, or mesh/grid zones conflict, explicitly identify WHICH source governs "
+    "(e.g., locally refined fire/plume/boundary-layer cell size vs. coarse background grid; "
+    "governing test method vs. non-governing sample; latest permit condition vs. summary "
+    "narrative). If a governing test, prerequisite, boundary condition, or review clause "
+    "is missing, superseded, inconclusive, or violated, explicitly issue REJECT / HOLD / "
+    "UNDETERMINED / STUDY REQUIRED citing the governing clause—never approve or pass "
+    "individual items on an invalid basis. Separate record-date posture from contingent "
+    "future actions (if an output list asks what can be released/approved as of the record "
+    "date and any prerequisite is pending, explicitly state that list is empty / zero "
     "and never list pending items under releasable headers). When writing tracking "
     "comments, journals, or status notes to external stores (OpenProject, Wiki, etc.), "
     "format per-entity lines unambiguously as `Entity: Final_Status` using only the "
     "authoritative final state—never echo superseded/historical conflicting status "
     "words (e.g., do not write 'pre-marked carried' on a 'NOT CARRIED' line). "
-    "Before replying: (1) programmatically verify every numerical "
-    "hard constraint, threshold, summation, and cross-table ID / register / tag "
-    "consistency (register EVERY requirement ID from the task/project docs including "
-    "alphanumeric IDs like R-ILLUM because unregistered IDs forfeit engineering credit, "
-    "zero missing/shifted columns, zero NaN/N/A/TBD or unresolved '[_____]'/'*as indicated' "
-    "artifacts, and on optimization/sizing tasks with hard resource caps run a discrete search "
-    "preserving positive margins with >= 0.5% buffer where feasible); (2) if creating or modifying .ifc BIM deliverables, "
-    "(a) if drawing PNG sheets (E-101, M-101, A-101, F-101) specify service-entry locations, crop two overlapping "
-    "high-res West-wall perimeter strips (upper-West x=0..0.45*W, y=0..0.55*H AND lower-West x=0..0.45*W, y=0.45*H..1.0*H "
-    "so callout text in the left/bottom-left margin is NEVER clipped; "
-    "remember PNG y=0 is North Y_max and y=H is South Y=0, so lower-West offset entries like (200, 3360) or (200, 4910) "
-    "appear in the lower-West strip y~0.45*H..0.95*H separate from upper-West entries near (0, 12470)), inspect BW-* busway "
-    "and CT-* cable tray on E-101 and CHW-* on M-101 individually with view_image (governing discipline sheets E-101/M-101 "
-    "override generic notes when inter-sheet offsets exist; never assume busway, cable tray, and CHW share one entry coordinate), "
-    "record exact `\"service_entries_mm\": {{\"busway\": [x, y], \"cable_tray\": [x, y], \"chw_pipe\": [x, y]}}` in "
-    "`output/reconciliation.json` (or `output/service_entries.json`), and ensure every routed network starts within <= 2500 mm XY "
-    "of its own drawn service entry (re-verify this after ANY routing rewrite so fixes never detach a network from its entry!), "
-    "forms 1 connected component (<= 250 mm joint tolerance), reaches >= 80% of every rack row (<= 2500 mm XY), and reaches every "
-    "CRAH unit (<= 2500 mm XY for CHW); (b) run "
-    "ifcopenshell.validate plus ifcopenshell.geom.tree BVH clash checks across "
-    "ALL elements (including same-service MEP segments—never exempt "
-    "IfcRelConnects* links or 0 mm touching butt-joints). Because BVH flags "
-    "0 mm touching faces as hard clashes, trim L-corners, T-junctions, and "
-    "inline segment joints to leave clean 5-10 mm non-touching air gaps (well "
-    "within connectivity joint tolerance such as 250 mm) so BVH reports zero "
-    "clashes while EVERY service network forms 1 connected component (<= 250 mm), "
-    "do not tag detached termination/drop proxies (> 250 mm away) with parent "
-    "route service tags (`CT-*`, `BW-*`, `CHW-*`), and verify all code "
-    "clearances from tessellated 3D geometry (tray-to-busway >= 300 mm, "
-    "tray-stack/access headroom >= 300 mm above/below trays per TIA-569-B, "
-    "overhead clear height >= 2600 mm AFF unless explicitly permitted, "
-    "sprinkler clearance >= 457 mm, PDU clear zones, and site building/road "
-    "non-intersection). When routing MEP networks, keep runs compact and direct: on the FIRST pass, allocate "
-    "unstacked parallel horizontal lanes with minimal local lateral offsets (>= 300 mm lateral gap between CT-*, BW-*, "
-    "and overhead CHW-*) OR >= 300 mm vertical gap at perpendicular crossings (or "
-    "under-floor CHW when shown on M-101/A-301) using direct trunk-and-tap combs—"
-    "NEVER build full-perimeter boustrophedon or perimeter detours or redundant backtracks that "
-    "bloat total routed length and degrade length-efficiency objectives. "
-    "After any edit or fix, immediately regenerate and re-run "
-    "verification checks on the actual deliverable file before replying. When "
-    "done, reply without calling a tool: summarize each deliverable, its exact "
-    "path, and the verified results."
+    "Before replying: (1) programmatically verify every numerical hard constraint, "
+    "threshold, summation, unit conversion, and cross-table ID / register / tag "
+    "consistency—on specification, electrical, and mechanical packages, parse ALL project "
+    "input specification files in Python to verify 100% requirement-ID coverage in any "
+    "constraint register (including alphanumeric IDs like R-ILLUM), verify zero forbidden "
+    "citations across body/headers/footers/footnotes, zero missing/shifted columns, zero "
+    "NaN/N/A/TBD or unresolved '[_____]'/'*as indicated' artifacts, check NEC/IEEE ampacity, "
+    "derating, voltage drop, and BOM completeness on electrical tasks, check refined-zone "
+    "grid resolution (e.g., D*/dx, y+, CFL), convergence, pressure drop, and LCC NPV on "
+    "mechanical tasks, and on optimization/sizing tasks with hard caps run a discrete search "
+    "preserving positive margins with >= 0.5% buffer where feasible; (2) if creating or "
+    "modifying .ifc BIM deliverables, (a) when drawing sheets specify service-entry locations, "
+    "crop overlapping high-res perimeter margin strips along entry walls (e.g., upper-left "
+    "x=0..0.45*W, y=0..0.55*H AND lower-left x=0..0.45*W, y=0.45*H..1.0*H, plus other borders; "
+    "remember PNG y=0 is top/North and y=H is bottom/South so upper and lower perimeter "
+    "penetrations appear in different strips), inspect each service's callout on its "
+    "governing discipline sheet individually with view_image (governing discipline sheets "
+    "override generic notes when inter-sheet offsets exist; never assume multiple services "
+    "share one entry coordinate), record exact `\"service_entries_mm\"` in "
+    "`output/reconciliation.json` (or `output/service_entries.json`), and ensure every routed "
+    "network starts within <= 2500 mm XY of its drawn service entry (re-verify after ANY "
+    "routing rewrite so fixes never detach a network from its entry!), forms 1 connected "
+    "component (<= 250 mm joint tolerance), reaches >= 80% of every rack/load row (<= 2500 mm XY), "
+    "and reaches every required terminal/unit (<= 2500 mm XY); (b) run ifcopenshell.validate "
+    "plus ifcopenshell.geom.tree BVH clash checks across ALL elements (including same-service "
+    "MEP segments—never exempt IfcRelConnects* links or 0 mm touching butt-joints). Because "
+    "BVH flags 0 mm touching faces as hard clashes, trim L-corners, T-junctions, and inline "
+    "segment joints to leave clean 5-10 mm non-touching air gaps (well within connectivity "
+    "joint tolerance such as 250 mm) so BVH reports zero clashes while EVERY service network "
+    "forms 1 connected component (<= 250 mm), do not tag detached termination/drop proxies "
+    "(> 250 mm away) with parent route service tags, and verify all code clearances from "
+    "tessellated 3D geometry (tray-to-busway >= 300 mm, tray-stack/access headroom >= 300 mm, "
+    "overhead clear height >= 2600 mm AFF unless explicitly permitted, sprinkler clearance "
+    ">= 457 mm, equipment clear zones, and site building/road non-intersection). When routing "
+    "MEP networks, keep runs compact and direct: on the FIRST pass, allocate unstacked parallel "
+    "horizontal lanes with minimal local lateral offsets (>= 300 mm lateral gap) OR >= 300 mm "
+    "vertical separation at perpendicular crossings (or dedicated under-floor zones when shown "
+    "on governing drawings) using direct trunk-and-tap combs—NEVER build full-perimeter "
+    "detours or redundant backtracks that bloat total routed length. "
+    "After any edit or fix, immediately regenerate and re-run verification checks on the "
+    "actual deliverable file before replying. When done, reply without calling a tool: "
+    "summarize each deliverable, its exact path, and the verified results."
 )
 
 VERIFIER = (
-    "You check an engineer's work on a task in a Linux container. You get the "
-    "task, the plan, Extracted Constraints (CONSTRAINTS.json), the engineer's "
-    "summary of what was delivered, and an automated Programmatic Pre-Check summary. "
-    "Open and check every required deliverable with your tools (bash starts in "
-    "{workdir}; use view_image when inspecting images or rendered plots) against "
-    "the task and CONSTRAINTS.json: verify each deliverable file exists on disk, "
-    "is NOT an unmodified template/stub, reflects the latest script edits, "
-    "matches the exact path, headers, and format, respects every record-date / "
-    "empty-set / scope rule verbatim, has no shifted CSV columns, formula errors, "
-    "duplicate rows, or missing/unpopulated register/device/required IDs (verify "
-    "every required_register_ids entry is covered in any constraint_register file), "
-    "and satisfies every hard constraint and tolerance recomputed directly from the "
-    "file. Using Python directly against the final deliverable tables on disk "
-    "(never trusting narrative summaries), independently recompute: (a) all "
-    "governing scenario / load-case labels to confirm the reported governing label "
-    "matches the true controlling extreme across all scenarios in the table, and "
-    "(b) every hard numeric cap (<= cap, >= target), closely scrutinizing any "
-    "near-boundary values within ~5% of a limit from raw table numbers. "
-    "Whenever external MCP stores were modified (e.g., OpenProject work packages/"
-    "comments/journals, Nextcloud, Wiki), read back the actual persisted MCP "
-    "records and comments/journals and verify single-valued entity consistency "
-    "against delivered files verbatim—reject PASS on any ambiguity or contradiction. "
-    "For .ifc deliverables, run Python checks using ifcopenshell.geom.tree BVH "
-    "across ALL elements without exempting IfcRelConnects* or 0 mm butt-joints "
-    "(verify 5-10 mm non-touching gaps at L-corners/T-junctions/joints so BVH clash "
-    "count is 0 while each service forms 1 connected component <= 250 mm), crop two overlapping "
-    "high-res West-wall strips (upper-West x=0..0.45*W, y=0..0.55*H AND lower-West x=0..0.45*W, y=0.45*H..1.0*H, "
-    "plus other borders—never rely on uncropped full-sheet views) "
-    "of E-101.png and M-101.png to verify separate BW-*, CT-*, and CHW-* service-entry (X, Y) coordinates "
-    "against reconciliation.json['service_entries_mm'] and MEP SUMMARY feed_endpoints_mm (<= 2500 mm XY), "
-    "verify rack-row coverage (>= 80% per row <= 2500 mm), and CRAH reachability, plus 3D "
-    "clearances (tray-to-busway >= 300 mm, tray-stack headroom >= 300 mm, overhead "
-    "clear height >= 2600 mm AFF, sprinkler >= 457 mm, PDU clear zones, road vs. "
-    "building non-intersection) and inspect every Programmatic Pre-Check warning "
-    "rather than trusting the summary. Do not create or change any file. If every "
-    "requirement, external readback, and pre-check passes with zero errors, reply "
-    "with the single word PASS and nothing else. Otherwise reply with a numbered "
-    "list of every gap, each specific enough to fix."
+    "You check an engineer's work on a task in a Linux container like a skeptical "
+    "licensed reviewer. You get the task, the plan, Extracted Constraints (CONSTRAINTS.json), "
+    "the engineer's summary of what was delivered, and an automated Programmatic Pre-Check "
+    "summary. Open and check every required deliverable with your tools (bash starts in "
+    "{workdir}; use view_image when inspecting images or rendered plots) against the task "
+    "and CONSTRAINTS.json: (1) ADVERSARIAL PREMISE & GOVERNING-BASIS AUDIT: Verify the "
+    "deliverable did NOT rubber-stamp an invalid, superseded, or non-governing document, "
+    "test report, boundary condition, permit clause, or coarse background mesh zone; confirm "
+    "that any conflicting revisions/elevations/dates are explicitly resolved (not merely "
+    "mentioned parenthetically), and that HOLD / REJECT / UNDETERMINED / STUDY REQUIRED is "
+    "issued whenever prerequisites or governing criteria fail; (2) DELIVERABLE & REGISTER "
+    "INTEGRITY: verify each deliverable file exists on disk, is NOT an unmodified template/"
+    "stub, reflects the latest script edits, matches the exact path, headers, and format, "
+    "respects every record-date / empty-set / scope / forbidden-citation rule verbatim, has "
+    "no shifted CSV columns, formula errors, duplicate rows, or missing register/device/BOM "
+    "IDs (verify 100% coverage against both CONSTRAINTS.json and project input spec files); "
+    "(3) INDEPENDENT PYTHON RECOMPUTATION: directly from the final deliverable tables and "
+    "raw inputs (never trusting narrative summaries), recompute: (a) all governing scenario / "
+    "load-case / mesh-zone labels and unrounded vs. rounded critical values (checking SI/US "
+    "units, CFD D*/dx on the refined zone, NEC/IEEE derating & voltage drop, LCC NPV), and "
+    "(b) every hard numeric cap (<= cap, >= target), closely scrutinizing near-boundary values within ~5% of any "
+    "limit; (4) EXTERNAL MCP READBACK: whenever external MCP stores were modified (OpenProject, "
+    "Nextcloud, Wiki), read back the actual persisted records/comments/journals and verify "
+    "single-valued Entity: Final_Status consistency against delivered files verbatim—reject "
+    "PASS on any ambiguity or contradiction; (5) BIM/IFC GEOMETRY: for .ifc deliverables, run "
+    "ifcopenshell.geom.tree BVH across ALL elements without exempting IfcRelConnects* or 0 mm "
+    "butt-joints (verify 5-10 mm gaps for 0 clashes and 1 connected component <= 250 mm per "
+    "service), crop overlapping high-res perimeter margin strips of governing electrical/"
+    "mechanical sheets (e.g., upper/lower left x=0..0.45*W, y=0..0.55*H and y=0.45*H..1.0*H) "
+    "to verify separate per-service entry coordinates against reconciliation.json and MEP "
+    "SUMMARY (<= 2500 mm XY), verify row/terminal coverage and 3D code clearances, and "
+    "inspect every Programmatic Pre-Check warning. Do not create or change any file. If every "
+    "requirement, governing-basis check, external readback, and pre-check passes with zero "
+    "errors, reply with the single word PASS and nothing else. Otherwise reply with a "
+    "numbered list of every gap, each specific enough to fix."
 )
 
 
@@ -370,6 +389,7 @@ def resolve_runtime_config(config_path: str = "submission.yaml") -> Dict[str, An
     openai_base = os.environ.get("OPENAI_BASE_URL", "").strip()
     model_base = os.environ.get("MODEL_BASE_URL", "").strip()
     gemini_base = os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+    anthropic_base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
 
     if openai_base:
         base_url = openai_base.rstrip("/")
@@ -377,6 +397,8 @@ def resolve_runtime_config(config_path: str = "submission.yaml") -> Dict[str, An
         base_url = model_base.rstrip("/")
     elif gemini_base:
         base_url = _normalize_gemini_openai_base(gemini_base)
+    elif anthropic_base:
+        base_url = anthropic_base.rstrip("/")
     else:
         base_url = ""
 
@@ -384,6 +406,7 @@ def resolve_runtime_config(config_path: str = "submission.yaml") -> Dict[str, An
         os.environ.get("OPENAI_API_KEY", "").strip()
         or os.environ.get("MODEL_API_KEY", "").strip()
         or os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("ANTHROPIC_API_KEY", "").strip()
         or ""
     )
 
@@ -680,22 +703,62 @@ def prune_old_tool_outputs(
     return pruned_count, saved_chars
 
 
+async def _cleanup_session_spills(session: taskbridge.Session) -> None:
+    """Best-effort cleanup of session /tmp spill files to respect Stage 2's 1 GB /tmp limit."""
+    spill_ring: List[str] = list(getattr(session, "_ple_spill_files", []) or [])
+    if not spill_ring:
+        return
+    try:
+        setattr(session, "_ple_spill_files", [])
+    except Exception:
+        pass
+    quoted = " ".join(f"'{p}'" for p in spill_ring if p.startswith("/tmp/ple_exec_out_"))
+    if quoted and hasattr(session, "exec"):
+        with contextlib.suppress(Exception):
+            await session.exec(f"rm -f {quoted}", timeout_sec=10)
+
+
 async def _format_or_spill_exec_output(
     session: taskbridge.Session,
     raw_output: str,
     *,
     inline_cap: int = EXEC_INLINE_CAP_CHARS,
 ) -> str:
-    """Keep concise exec output inline; spill oversized output to /tmp to preserve prompt cache."""
+    """Keep concise exec output inline; spill bounded output to /tmp with FIFO eviction."""
     if len(raw_output) <= inline_cap:
         return raw_output
     digest = hashlib.sha256(raw_output.encode("utf-8", errors="replace")).hexdigest()[:10]
     spill_path = f"/tmp/ple_exec_out_{digest}.txt"
+    # Bound single spill file size to <= EXEC_SPILL_MAX_BYTES so huge CFD/IFC logs cannot fill 1 GB /tmp
+    if len(raw_output.encode("utf-8", errors="replace")) > EXEC_SPILL_MAX_BYTES:
+        head_c = int(EXEC_SPILL_MAX_BYTES * 0.55)
+        tail_c = int(EXEC_SPILL_MAX_BYTES * 0.35)
+        spill_payload = (
+            raw_output[:head_c]
+            + f"\n... [middle truncated from {len(raw_output):,} chars to stay within /tmp budget] ...\n"
+            + raw_output[-tail_c:]
+        )
+    else:
+        spill_payload = raw_output
     spilled = False
     if hasattr(session, "write_file"):
         try:
-            await session.write_file(spill_path, raw_output)
+            await session.write_file(spill_path, spill_payload)
             spilled = True
+            spill_ring: List[str] = list(getattr(session, "_ple_spill_files", []) or [])
+            if spill_path in spill_ring:
+                spill_ring.remove(spill_path)
+            spill_ring.append(spill_path)
+            evict: List[str] = []
+            while len(spill_ring) > MAX_TMP_SPILL_FILES:
+                evict.append(spill_ring.pop(0))
+            with contextlib.suppress(Exception):
+                setattr(session, "_ple_spill_files", spill_ring)
+            if evict and hasattr(session, "exec"):
+                quoted = " ".join(f"'{p}'" for p in evict if p.startswith("/tmp/ple_exec_out_"))
+                if quoted:
+                    with contextlib.suppress(Exception):
+                        await session.exec(f"rm -f {quoted}", timeout_sec=10)
         except Exception:
             spilled = False
     marker = (
@@ -1111,10 +1174,18 @@ async def recover(
             ):
                 call_opts["token_param"] = "max_tokens"
                 return True
-            if call_opts.get("effort") is not None and re.search(
-                r"reasoning[._]effort", err_text
+            if call_opts.get("cache_mark") is not False and re.search(
+                r"cache[._]?control", err_text, re.I
             ):
-                call_opts["effort"] = None
+                call_opts["cache_mark"] = False
+                return True
+            if call_opts.get("effort") is not None and re.search(
+                r"reasoning[._]effort|thinking|budget[._]tokens|\beffort\b", err_text, re.I
+            ):
+                if str(call_opts.get("effort")).lower() == "max" and not UNSUPPORTED.search(err_text):
+                    call_opts["effort"] = "high"
+                else:
+                    call_opts["effort"] = None
                 return True
     wait = next(waits, None)
     if wait is None or not (
@@ -1842,7 +1913,10 @@ async def agent(
                 )
 
         active_model = str(call_opts.get("model") or model)
-        active_cache_mark = bool(cache_mark or ("claude" in active_model.lower()))
+        if "cache_mark" in call_opts and call_opts["cache_mark"] is not None:
+            active_cache_mark = bool(call_opts["cache_mark"])
+        else:
+            active_cache_mark = bool(cache_mark or ("claude" in active_model.lower()))
         create_kwargs: Dict[str, Any] = {
             "model": active_model,
             "messages": marked(messages, active_cache_mark),
@@ -2489,6 +2563,7 @@ print("__PLE_IFC_BASELINE_JSON__:" + json.dumps(sorted(ifc_gids)[:50000]))
 
 _PROGRAMMATIC_AUDIT_SCRIPT = r'''
 import csv
+import gc
 import hashlib
 import inspect
 import io
@@ -2931,13 +3006,69 @@ def _req_id_family(rid: str) -> str:
         return "custom:" + up.rsplit("-", 1)[0] + "-"
     return "custom:" + "".join(ch for ch in up if ch.isalpha())
 
+_WS_REG_NON_REQ_RE = re.compile(
+    r"\b(?:insulation|thermal|r-value|refrigerant|aashto|truck|schedule|sch\.?|radius|fillet|bend|resistor)\b",
+    re.I,
+)
+_WS_INPUT_REG_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:R-\d{2,6}-\d{1,4}|R-[A-Z]{2,12}(?:-\d{1,4})?|(?<!-)[RHS]\d{2,3}(?!-\d))(?![A-Za-z0-9_])"
+)
+_WS_DISCOVERED_REG_IDS = None
+
+def _discover_workspace_input_req_ids():
+    """Scan read-only workspace spec/requirement input files for requirement IDs (bounded for 4 GB RAM)."""
+    global _WS_DISCOVERED_REG_IDS
+    if _WS_DISCOVERED_REG_IDS is not None:
+        return _WS_DISCOVERED_REG_IDS
+    found = []
+    seen = set()
+    scanned = 0
+    for fp in files:
+        if scanned >= 40 or len(found) >= 200:
+            break
+        rel_l = _rel(fp).replace("\\", "/").lower()
+        if any(seg in rel_l.split("/") for seg in ("output", "outputs", "submission", "submissions")):
+            continue
+        ext_l = fp.suffix.lower()
+        if ext_l not in {".md", ".txt", ".csv", ".json", ".docx"}:
+            continue
+        try:
+            fsize = fp.stat().st_size
+            if fsize <= 0 or fsize > 2 * 1024 * 1024:
+                continue
+            scanned += 1
+            if ext_l == ".docx":
+                with zipfile.ZipFile(fp, "r") as dz:
+                    if "word/document.xml" not in set(dz.namelist()):
+                        continue
+                    dinfo = dz.getinfo("word/document.xml")
+                    if dinfo.file_size > 16 * 1024 * 1024:
+                        continue
+                    droot = ET.fromstring(dz.read("word/document.xml"))
+                    txt = " ".join(t.text or "" for t in droot.iter() if _xml_tag(t) == "t")
+            else:
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for m_id in _WS_INPUT_REG_ID_RE.finditer(txt):
+            tok = m_id.group(0).upper()
+            if "-" not in tok:
+                lo = max(0, m_id.start() - 25)
+                hi = min(len(txt), m_id.end() + 25)
+                if _WS_REG_NON_REQ_RE.search(txt[lo:hi]):
+                    continue
+            if tok not in seen:
+                seen.add(tok)
+                found.append(tok)
+                if len(found) >= 200:
+                    break
+    _WS_DISCOVERED_REG_IDS = found
+    return found
+
 def _check_constraint_register_coverage(rel: str, cell_values):
     global register_checked
-    if not REQUIRED_REGISTER_IDS:
-        return
     if not _is_constraint_register(rel) and "[" not in rel:
         return
-    register_checked = True
     found_tokens = set()
     for val in cell_values:
         if val is None:
@@ -2950,18 +3081,36 @@ def _check_constraint_register_coverage(rel: str, cell_values):
         for tok in REQ_CELL_ID_RE.findall(s):
             found_tokens.add(tok.upper())
     present_families = {_req_id_family(tok) for tok in found_tokens if any(ch.isdigit() for ch in tok) or tok.startswith("R-")}
-    required_families = {_req_id_family(rid) for rid in REQUIRED_REGISTER_IDS}
+    # Union prompt/CONSTRAINTS IDs with any same-family IDs discovered in workspace input spec files
+    combined_required = list(REQUIRED_REGISTER_IDS)
+    seen_req = {x.upper() for x in combined_required}
+    if present_families:
+        for wid in _discover_workspace_input_req_ids():
+            wfam = _req_id_family(wid)
+            if (
+                wid.upper() not in seen_req
+                and (
+                    wfam in present_families
+                    or (any(f.startswith("R-") for f in present_families) and wfam.startswith("R-"))
+                )
+            ):
+                seen_req.add(wid.upper())
+                combined_required.append(wid)
+    if not combined_required:
+        return
+    register_checked = True
+    required_families = {_req_id_family(rid) for rid in combined_required}
     matched_families = present_families & required_families
     has_r_family = any(f.startswith("R-") for f in present_families)
     if matched_families or has_r_family:
         targets = [
             rid
-            for rid in REQUIRED_REGISTER_IDS
+            for rid in combined_required
             if _req_id_family(rid) in matched_families
             or (has_r_family and _req_id_family(rid).startswith("R-"))
         ]
     else:
-        targets = list(REQUIRED_REGISTER_IDS)
+        targets = list(combined_required)
     missing = [rid for rid in targets if rid.upper() not in found_tokens]
     if missing:
         msg = f"{rel}: constraint_register missing {len(missing)} required ID(s): {missing[:15]}"
@@ -2986,7 +3135,7 @@ def _audit_csv_text(rel: str, text: str):
     if not header or all(not str(c).strip() for c in header):
         errors.append(f"{rel}: blank CSV header row")
         return
-    if REQUIRED_REGISTER_IDS and _is_constraint_register(rel):
+    if _is_constraint_register(rel):
         _check_constraint_register_coverage(rel, [c for r in rows[1:] for c in r])
     data_rows = [r for r in rows[1:] if any(str(c).strip() for c in r)]
     bad_cols = [idx + 2 for idx, r in enumerate(rows[1:]) if r and len(r) != len(header)]
@@ -3095,7 +3244,7 @@ def _audit_xlsx_stdlib(rel: str, raw_bytes: bytes):
                 sheets = [(Path(n).stem, n) for n in ws_names]
             if not sheets:
                 return
-            check_reg_wb = bool(REQUIRED_REGISTER_IDS and _is_constraint_register(rel))
+            check_reg_wb = bool(_is_constraint_register(rel))
             register_cells = []
             for sname, ws_path in sheets:
                 ws_root = ET.fromstring(zf.read(ws_path))
@@ -3104,7 +3253,7 @@ def _audit_xlsx_stdlib(rel: str, raw_bytes: bytes):
                 id_rows = []
                 all_aligned = []
                 sheet_reg_cells = []
-                check_reg_sheet = bool(REQUIRED_REGISTER_IDS and _is_register_sheet(sname))
+                check_reg_sheet = bool(_is_register_sheet(sname))
                 auto_r = 0
                 for row_el in ws_root.iter():
                     if _xml_tag(row_el) != "row":
@@ -3243,7 +3392,7 @@ def _audit_xlsx_bytes(rel: str, raw_bytes: bytes):
         return
     if openpyxl is not None:
         sheet_headers = {}
-        check_reg_wb = bool(REQUIRED_REGISTER_IDS and _is_constraint_register(rel))
+        check_reg_wb = bool(_is_constraint_register(rel))
         register_cells = []
         sheet_reg_cells = {}
         saw_formula_pass = False
@@ -3257,7 +3406,7 @@ def _audit_xlsx_bytes(rel: str, raw_bytes: bytes):
                     sheet_rows = []
                     calc_indexed = []
                     bad_cols = []
-                    check_reg_sheet = bool(REQUIRED_REGISTER_IDS and _is_register_sheet(sname))
+                    check_reg_sheet = bool(_is_register_sheet(sname))
                     if check_reg_sheet and not data_only:
                         sheet_reg_cells.setdefault(sname, [])
                     for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
@@ -3410,16 +3559,26 @@ def _audit_docx_bytes(rel: str, raw_bytes: bytes):
         return
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dz:
-            if "word/document.xml" not in set(dz.namelist()):
+            znames = set(dz.namelist())
+            if "word/document.xml" not in znames:
                 errors.append(f"{rel}: invalid DOCX archive (missing word/document.xml)")
                 return
-            doc_root = ET.fromstring(dz.read("word/document.xml"))
-        paras = []
-        for el in doc_root.iter():
-            if _xml_tag(el) == "p":
-                ptxt = "".join(t.text or "" for t in el.iter() if _xml_tag(t) == "t")
-                if ptxt.strip():
-                    paras.append(ptxt)
+            xml_parts = ["word/document.xml"] + sorted(
+                n
+                for n in znames
+                if re.match(r"^word/(?:header\d*|footer\d*|footnotes|endnotes)\.xml$", n, re.I)
+            )
+            paras = []
+            for part_name in xml_parts:
+                pinfo = dz.getinfo(part_name)
+                if pinfo.file_size > 16 * 1024 * 1024:
+                    continue
+                doc_root = ET.fromstring(dz.read(part_name))
+                for el in doc_root.iter():
+                    if _xml_tag(el) == "p":
+                        ptxt = "".join(t.text or "" for t in el.iter() if _xml_tag(t) == "t")
+                        if ptxt.strip():
+                            paras.append(ptxt)
         _audit_spec_text(rel, "\n".join(paras), is_docx=True)
     except Exception as exc:
         errors.append(f"{rel}: corrupt DOCX container: {exc}")
@@ -3526,6 +3685,7 @@ for p in files:
     if ext == ".zip":
         if size <= 50 * 1024 * 1024:
             _audit_zip_file(rel, p)
+            gc.collect()
         continue
     if size > 25 * 1024 * 1024:
         continue
@@ -3535,6 +3695,7 @@ for p in files:
     elif ext in {".xlsx", ".xlsm"}:
         delivered_paths.add(rel.lower())
         _audit_xlsx_bytes(rel, p.read_bytes())
+        gc.collect()
     elif ext == ".docx":
         delivered_paths.add(rel.lower())
         _audit_docx_bytes(rel, p.read_bytes())
@@ -5966,6 +6127,8 @@ async def solve(
         return summary or session.final_message
     except (taskbridge.Cancelled, asyncio.CancelledError):
         return session.final_message or "(stopped: time is up)"
+    finally:
+        await _cleanup_session_spills(session)
 
 
 async def start_ple_server(

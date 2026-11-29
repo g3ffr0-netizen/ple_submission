@@ -28,6 +28,11 @@ on:
         required: false
         default: ""
         type: string
+      model_override:
+        description: "Optional sponsored model_api override for benchmarking (e.g. google-cloud/gemini-4-carbon, google-cloud/gemini-4-neon, google-cloud/gemini-4-hydrogen, google-cloud/claude-opus-5-5)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -209,6 +214,22 @@ jobs:
 
           cfg_path = Path(os.environ["RUNNER_TEMP"]) / "ple_kit" / "kit" / "model_proxy" / "config.yaml"
           cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+
+          model_list = list(cfg.get("model_list") or [])
+          existing_names = {str(m.get("model_name") or "") for m in model_list if isinstance(m, dict)}
+          for new_g4 in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"):
+              if new_g4 not in existing_names:
+                  model_list.append(
+                      {
+                          "model_name": new_g4,
+                          "litellm_params": {
+                              "model": f"vertex_ai/{new_g4}",
+                              "vertex_project": "os.environ/VERTEXAI_PROJECT",
+                              "vertex_location": "global",
+                          },
+                      }
+                  )
+          cfg["model_list"] = model_list
 
           litellm_settings = dict(cfg.get("litellm_settings") or {})
           litellm_settings["num_retries"] = 6
@@ -586,6 +607,22 @@ jobs:
           cfg_path = Path(os.environ["RUNNER_TEMP"]) / "ple_kit" / "kit" / "model_proxy" / "config.yaml"
           cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
 
+          model_list = list(cfg.get("model_list") or [])
+          existing_names = {str(m.get("model_name") or "") for m in model_list if isinstance(m, dict)}
+          for new_g4 in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"):
+              if new_g4 not in existing_names:
+                  model_list.append(
+                      {
+                          "model_name": new_g4,
+                          "litellm_params": {
+                              "model": f"vertex_ai/{new_g4}",
+                              "vertex_project": "os.environ/VERTEXAI_PROJECT",
+                              "vertex_location": "global",
+                          },
+                      }
+                  )
+          cfg["model_list"] = model_list
+
           litellm_settings = dict(cfg.get("litellm_settings") or {})
           litellm_settings["num_retries"] = 6
           litellm_settings["request_timeout"] = max(int(litellm_settings.get("request_timeout") or 0), 600)
@@ -718,7 +755,20 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           TASK_ID: ${{ matrix.task_id }}
+          MODEL_OVERRIDE: ${{ inputs.model_override }}
         run: |
+          if [ -n "$MODEL_OVERRIDE" ]; then
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+          sub_path = Path(os.environ["GITHUB_WORKSPACE"]) / "submission.yaml"
+          data = yaml.safe_load(sub_path.read_text(encoding="utf-8")) or {}
+          data["model_api"] = os.environ["MODEL_OVERRIDE"].strip()
+          sub_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+          print(f"Benchmark override: submission.yaml model_api -> {data['model_api']}")
+          PY
+          fi
           cd "$RUNNER_TEMP/ple_kit"
           rm -rf "$RUNNER_TEMP/eval_run"
 
@@ -997,6 +1047,9 @@ jobs:
           RATES = {
               "gemini-3.8-flash": {"input": 0.15, "cache": 0.04, "output": 0.60},
               "gemini-4-argon": {"input": 1.25, "cache": 0.31, "output": 10.00},
+              "gemini-4-carbon": {"input": 1.25, "cache": 0.31, "output": 10.00},
+              "gemini-4-neon": {"input": 1.25, "cache": 0.31, "output": 10.00},
+              "gemini-4-hydrogen": {"input": 0.30, "cache": 0.08, "output": 2.50},
               "gemini-3.1-pro-preview": {"input": 1.25, "cache": 0.31, "output": 10.00},
               "claude-opus-5-5": {"input": 15.00, "cache": 1.50, "output": 75.00},
           }

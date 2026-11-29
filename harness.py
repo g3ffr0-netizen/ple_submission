@@ -19,6 +19,28 @@ DEFAULT_FALLBACK_MODELS = [
     "gemini-3.8-flash",
 ]
 
+# All 11 official Google-sponsored Stage 2 models (including post-launch Gemini 4 additions).
+SPONSORED_GOOGLE_CLOUD_MODELS: Tuple[str, ...] = (
+    "google-cloud/gemini-4-carbon",
+    "google-cloud/gemini-4-neon",
+    "google-cloud/gemini-4-hydrogen",
+    "google-cloud/gemini-4-argon",
+    "google-cloud/gemini-3.8-flash",
+    "google-cloud/gemini-3.1-pro-preview",
+    "google-cloud/gemma-4-26b",
+    "google-cloud/claude-opus-5-5",
+    "google-cloud/gpt-oss-120b",
+    "google-cloud/glm-5.2",
+    "google-cloud/llama-4-maverick",
+)
+
+
+def is_supported_google_cloud_model(model_api: Optional[str]) -> bool:
+    """Return True if `model_api` matches one of the 11 official Google-sponsored identifiers."""
+    if not isinstance(model_api, str):
+        return False
+    return model_api.strip() in SPONSORED_GOOGLE_CLOUD_MODELS
+
 _CLOSED_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 
 
